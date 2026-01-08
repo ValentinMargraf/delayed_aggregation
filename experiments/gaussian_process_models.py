@@ -438,7 +438,64 @@ def build_gp_from_posterior(X_train, Y_train, posterior_sample, kernel="matern52
         print("covar module", covar_module)
     return gp
 
+def build_gp_from_lengthscale(X_train, Y_train, lengthscale, kernel="matern52"):
+    #X_train_scaled, _, _ = normalize_inputs(X_train)
+    #Y_train_scaled, _, _ = standardize_outputs(Y_train)
 
+    device = X_train.device
+    dtype = X_train.dtype
+    d = X_train.shape[1]
+
+    noise_value = torch.tensor(1e-3, dtype=dtype, device=device)
+
+    #print("Noise value:", noise_value)
+    #print("mean ", posterior_sample["mean0"])
+    #print("lengthscale ", posterior_sample["lengthscale"])
+    #print("out ", posterior_sample["outputscale"].to(dtype=dtype, device=device))
+
+    mean_module = ConstantMean()
+    mean_module.initialize(constant=torch.tensor(0, dtype=dtype, device=device))
+    mean_module.constant.requires_grad_(False)
+
+    if kernel == "rbf":
+        covar_module = ScaleKernel(RBFKernel(ard_num_dims=d))
+    elif kernel == "matern52":
+        covar_module = ScaleKernel(MaternKernel(nu=2.5, ard_num_dims=d))
+
+    lengthscale = torch.tensor(lengthscale, dtype=dtype, device=device)
+    covar_module.base_kernel.initialize(lengthscale=lengthscale)
+    covar_module.initialize(outputscale=torch.tensor(1, dtype=dtype, device=device))
+
+
+    noise_value = torch.clamp(noise_value, min=1e-4)
+    likelihood = GaussianLikelihood()
+    likelihood.initialize(noise=noise_value)
+
+    gp = SingleTaskGP(
+        X_train,
+        Y_train,
+        mean_module=mean_module,
+        input_transform=None,       # already normalized
+        outcome_transform=None,     # already standardized
+    )
+    gp.covar_module = covar_module
+    gp.likelihood = likelihood
+    gp.eval()
+    gp.likelihood.eval()
+    # Lengthscale
+    if hasattr(gp.covar_module, "base_kernel"):  # e.g., ScaleKernel
+        lengthscale = gp.covar_module.base_kernel.lengthscale.detach().cpu().numpy()
+        outputscale = gp.covar_module.outputscale.detach().cpu().numpy()
+    else:  # e.g., just RBFKernel
+        lengthscale = gp.covar_module.lengthscale.detach().cpu().numpy()
+        outputscale = None
+
+    # Noise
+    noise = gp.likelihood.noise.detach().cpu().numpy()
+
+    # Mean
+    mean = gp.mean_module.constant.detach().cpu().numpy() if hasattr(gp.mean_module, "constant") else None
+    return gp
 
 # -------------------------------------------------
 # 5. Untransform predictions if needed

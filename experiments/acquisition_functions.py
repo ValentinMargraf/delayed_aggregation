@@ -22,7 +22,8 @@ dtype = torch.float64
 
 # Mixture UCB: use hierarchical predictive mean & variance
 class MixtureUCB(AcquisitionFunction):
-    def __init__(self, gp_models, beta: float = 1.0, maximize: bool = False, median = False):
+    def __init__(self, gp_models, beta: float = 1.0, maximize: bool = False, median = False
+):
         super().__init__(gp_models[0])
         self.gp_models = gp_models
         self.beta = beta
@@ -40,6 +41,9 @@ class MixtureUCB(AcquisitionFunction):
             mus = mus.squeeze(-1)    # -> (M, batch)
         if vars_ is not None and vars_.size(-1) == 1:
             vars_ = vars_.squeeze(-1)
+
+
+
 
         if not self.median:
             # mixture mean
@@ -59,6 +63,8 @@ class MixtureUCB(AcquisitionFunction):
             ucb_mix = mu_mix + (self.beta ** 0.5) * std_mix
         else:
             ucb_mix = - mu_mix + (self.beta ** 0.5) * std_mix
+
+
 
         return ucb_mix.squeeze()
 
@@ -209,7 +215,6 @@ def sd_acqf_optimize_median(gp_models, bounds, maximize=False, beta=1.0, num_res
         ].item()
     elif mean:
         x_mean = candidates.mean(dim=0)  # shape: (d,)
-
         dists = torch.norm(candidates - x_mean, dim=1)
 
         # Compute coordinate-wise median
@@ -332,6 +337,8 @@ class RiskAwareUCB(AcquisitionFunction):
             q_values = mus + self.beta**0.5 * sigmas   # shape: (num_models, batch)
         else:
             q_values = - mus + self.beta**0.5 * sigmas   # shape: (num_models, batch)
+
+
 
 
         # mean and variance across plausible values

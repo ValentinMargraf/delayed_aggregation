@@ -93,70 +93,176 @@ def hartmann3(X: Tensor, noise_std: float = 0.0) -> Tensor:
 
     return y
 
-# -------------------------
-# Ackley 6D
-# -------------------------
-def ackley6(X: Tensor, noise_std: float = 0.0) -> Tensor:
+def ackley(X: Tensor, dim: int, noise_std: float = 0.0) -> Tensor:
+    """
+    Dimension-agnostic Ackley function.
+
+    Args:
+        X: Tensor of shape (dim,) or (n, dim)
+        dim: Dimensionality of the input
+        noise_std: Optional Gaussian noise std.
+
+    Returns:
+        Tensor of shape (n,) with function values.
+    """
+    # Ensure correct shape
     X_ = X.unsqueeze(0) if X.ndim == 1 else X
-    d = 6
-    assert X_.shape[1] == d, f"Expected input dimension {d}, got {X_.shape[1]}"
+    assert X_.shape[1] == dim, f"Expected input dimension {dim}, got {X_.shape[1]}"
+
+    # Ackley function
     term1 = -20.0 * torch.exp(-0.2 * torch.sqrt(torch.mean(X_**2, dim=1)))
     term2 = -torch.exp(torch.mean(torch.cos(2 * torch.pi * X_), dim=1))
-    f = term1 + term2 + 20 + torch.e
+    f = term1 + term2 + 20.0 + torch.e
+
+    # Optional noise
     if noise_std > 0:
         f = f + noise_std * torch.randn_like(f)
+
     return f
 
-# -------------------------
-# Rastrigin 8D
-# -------------------------
-def rastrigin8(X: Tensor, noise_std: float = 0.0) -> Tensor:
+
+def rastrigin(X: Tensor, dim: int, noise_std: float = 0.0) -> Tensor:
+    """
+    Rastrigin function in `dim` dimensions.
+
+    Args:
+        X: Tensor of shape (dim,) or (n, dim)
+        dim: Dimensionality of the input (e.g., 4, 8)
+        noise_std: Optional Gaussian noise std.
+
+    Returns:
+        Tensor of shape (n,) with function values.
+    """
+    # Ensure correct shape
     X_ = X.unsqueeze(0) if X.ndim == 1 else X
-    d = 8
-    assert X_.shape[1] == d, f"Expected input dimension {d}, got {X_.shape[1]}"
+    assert X_.shape[1] == dim, f"Expected input dimension {dim}, got {X_.shape[1]}"
+
+    # Rastrigin formula
     f = torch.sum(X_**2 - 10 * torch.cos(2 * torch.pi * X_) + 10, dim=-1)
+
+    # Add optional noise
     if noise_std > 0:
         f = f + noise_std * torch.randn_like(f)
+
     return f
 
-# -------------------------
-# Griewank 10D
-# -------------------------
-def griewank10(X: Tensor, noise_std: float = 0.0) -> Tensor:
+def griewank(X: Tensor, dim: int, noise_std: float = 0.0) -> Tensor:
+    """
+    Griewank function in `dim` dimensions.
+
+    Args:
+        X: Tensor of shape (dim,) or (n, dim)
+        dim: Dimensionality of the input (e.g., 3, 10)
+        noise_std: Optional Gaussian noise std.
+
+    Returns:
+        Tensor of shape (n,) with function values.
+    """
+    # Ensure correct shape
     X_ = X.unsqueeze(0) if X.ndim == 1 else X
-    d = 10
-    assert X_.shape[1] == d, f"Expected input dimension {d}, got {X_.shape[1]}"
+    assert X_.shape[1] == dim, f"Expected input dimension {dim}, got {X_.shape[1]}"
+
+    # Precompute index denominator (1..dim)
+    idx = torch.arange(1, dim + 1, dtype=X.dtype, device=X.device)
+
+    # Griewank definition
     term1 = torch.sum(X_**2 / 4000.0, dim=-1)
-    term2 = torch.prod(torch.cos(X_ / torch.sqrt(torch.arange(1, d+1, dtype=X.dtype, device=X.device))), dim=-1)
-    f = term1 - term2 + 1
+    term2 = torch.prod(torch.cos(X_ / torch.sqrt(idx)), dim=-1)
+    f = term1 - term2 + 1.0
+
+    # Optional Gaussian noise
     if noise_std > 0:
         f = f + noise_std * torch.randn_like(f)
+
     return f
 
-# -------------------------
-# Griewank 3D
-# -------------------------
-def griewank3(X: Tensor, noise_std: float = 0.0) -> Tensor:
+
+
+
+
+def levy(X: Tensor, dim: int, noise_std: float = 0.0) -> Tensor:
+    """
+    Lévy function in `dim` dimensions.
+
+    Args:
+        X: Tensor of shape (dim,) or (n, dim)
+        dim: Dimensionality of the input
+        noise_std: Optional Gaussian noise std.
+
+    Returns:
+        Tensor of shape (n,) with function values.
+    """
+    # Ensure correct shape
     X_ = X.unsqueeze(0) if X.ndim == 1 else X
-    d = 3
-    assert X_.shape[1] == d, f"Expected input dimension {d}, got {X_.shape[1]}"
-    term1 = torch.sum(X_**2 / 4000.0, dim=-1)
-    term2 = torch.prod(torch.cos(X_ / torch.sqrt(torch.arange(1, d+1, dtype=X.dtype, device=X.device))), dim=-1)
-    f = term1 - term2 + 1
+    assert X_.shape[1] == dim, f"Expected input dimension {dim}, got {X_.shape[1]}"
+
+    # Step 1: Compute w_i = 1 + (x_i - 1)/4
+    w = 1 + (X_ - 1) / 4
+
+    # Step 2: Evaluate the Lévy function
+    term1 = torch.sin(torch.pi * w[:, 0])**2
+
+    wi = w[:, :-1]
+    sum_term = torch.sum((wi - 1)**2 * (1 + 10 * torch.sin(torch.pi * wi + 1)**2), dim=-1)
+
+    wd = w[:, -1]
+    termd = (wd - 1)**2 * (1 + torch.sin(2 * torch.pi * wd)**2)
+
+    f = term1 + sum_term + termd
+
+    # Optional noise
     if noise_std > 0:
         f = f + noise_std * torch.randn_like(f)
+
     return f
 
-# -------------------------
-# Rastrigin 4D
-# -------------------------
-def rastrigin4(X: Tensor, noise_std: float = 0.0) -> Tensor:
-    X_ = X.unsqueeze(0) if X.ndim == 1 else X
-    d = 4
-    assert X_.shape[1] == d, f"Expected input dimension {d}, got {X_.shape[1]}"
-    f = torch.sum(X_**2 - 10 * torch.cos(2 * torch.pi * X_) + 10, dim=-1)
-    if noise_std > 0:
-        f = f + noise_std * torch.randn_like(f)
-    return f
+import os
+import numpy as np
+import pandas as pd
 
+class GPSampler:
+    def __init__(self, dim: int, seed: int, sigma: float = 1.0, noise_std:float = 0.0):
+        self.dim = dim
+        self.seed = seed
+        self.SIGMA = sigma
+        self.noise_std = noise_std
+
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(
+            base_dir,
+            f"gpsamples/csv/cfg_{dim}_{seed}.csv"
+        )
+        self._read_csv(path)
+
+        self.rng = np.random.default_rng(seed)
+
+    def _read_csv(self, path):
+        data = pd.read_csv(path)
+        self.w = data.iloc[:, 0:-2].to_numpy()
+        self.b = data.iloc[:, -2].to_numpy().reshape(-1, 1)
+        self.theta = data.iloc[:, -1].to_numpy().reshape(-1, 1)
+
+    def __call__(self, X: Tensor) -> Tensor:
+        if X.ndim == 1:
+            X = X.unsqueeze(0)
+
+        assert X.shape[-1] == self.dim, (
+            f"Expected input dim {self.dim}, got {X.shape[-1]}"
+        )
+
+        # (n, d)
+        x = X.detach().cpu().numpy()
+        y = len(self.b) * np.mean(
+            self.theta
+            * np.sqrt(2 * self.SIGMA / len(self.b))
+            * np.cos(self.w @ x.T + self.b),
+            axis=0,
+        )
+
+        y = torch.tensor(y, dtype=torch.float64)
+
+        if self.noise_std > 0:
+            y = y + torch.randn_like(y) * self.noise_std
+
+        return y
 
