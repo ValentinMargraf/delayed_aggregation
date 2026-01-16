@@ -1,0 +1,9 @@
+CREDENTIALS:
+  Database:
+    user: local_user
+    password: local_password
+    database: imprecise_bo
+  Connection:
+    Standard:
+      server: 127.0.0.1
+      port: 3306
