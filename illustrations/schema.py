@@ -50,7 +50,7 @@ model_A.likelihood.noise = 0.05
 
 model_B = SingleTaskGP(train_X, train_Y_std)
 model_B.covar_module = ScaleKernel(RBFKernel())
-model_B.covar_module.base_kernel.lengthscale = 0.3
+model_B.covar_module.base_kernel.lengthscale = 0.5
 model_B.likelihood.noise = 0.001
 
 # Grid Eval
@@ -113,7 +113,8 @@ def save_surface(filename, X, Y, Z, data_pts=None, is_ucb=False, cmap="coolwarm"
 
     ax = fig.add_subplot(111, projection="3d", computed_zorder=False)
     ax.axis("off")
-    ax.dist = 8  # Tight zoom
+    ax.dist = 4  # Tight zoom
+    # ax.set_box_aspect((1, 1, 0.4))
 
     # 1. Surface (Order 1)
     surf = ax.plot_surface(
@@ -136,31 +137,31 @@ def save_surface(filename, X, Y, Z, data_pts=None, is_ucb=False, cmap="coolwarm"
         X.numpy(), Y.numpy(), Z, zdir="z", offset=offset, cmap=cmap, alpha=0.3, zorder=1
     )
 
-    # 3. Details (Order 50)
+    # 3. Details
     if is_ucb:
         idx = np.argmax(Z)
         mx, my = X.numpy().flatten()[idx], Y.numpy().flatten()[idx]
         mz = Z.flatten()[idx]
         # Lift star slightly too
-        mz_lifted = mz + (z_span * 0.02)
+        mz_lifted = mz + (z_span * 0.2)
 
         ax.plot(
             [mx, mx],
             [my, my],
-            [offset, mz_lifted],
+            [mz, mz_lifted],
             color="k",
-            linestyle="--",
-            linewidth=1,
-            alpha=0.5,
+            linestyle=":",
+            linewidth=3,
+            alpha=1,
         )
         ax.scatter(
             [mx],
             [my],
             [mz_lifted],
             c="red",
-            s=220,
+            s=550,
             marker="*",
-            edgecolors="white",
+            edgecolors="black",
             zorder=3,
         )
 
@@ -185,7 +186,14 @@ def save_surface(filename, X, Y, Z, data_pts=None, is_ucb=False, cmap="coolwarm"
     ax.set_zlim(offset, Z.max())
     ax.view_init(elev=35, azim=-125)
 
-    plt.savefig(filename, transparent=True, bbox_inches="tight", pad_inches=0, dpi=300)
+    plt.tight_layout()
+    plt.savefig(
+        filename,
+        transparent=True,
+        bbox_inches="tight",
+        pad_inches=-0.24,
+        dpi=300,
+    )
     plt.close()
     print(f"Saved {filename}")
 
@@ -213,10 +221,10 @@ def save_2d_selection(filename, X, Y, bg_Z, candidates, medoid):
     ax.scatter(
         candidates[:, 0],
         candidates[:, 1],
-        c="cornflowerblue",
-        edgecolors="white",
-        linewidth=1,
-        s=60,
+        c="red",
+        s=550,
+        marker="*",
+        edgecolors="black",
     )
     ax.scatter(
         medoid[0],
@@ -224,11 +232,14 @@ def save_2d_selection(filename, X, Y, bg_Z, candidates, medoid):
         c="gold",
         edgecolors="black",
         linewidth=1.5,
-        s=180,
+        s=550,
         marker="D",
     )
 
-    plt.savefig(filename, transparent=True, bbox_inches="tight", pad_inches=0, dpi=300)
+    plt.tight_layout()
+    plt.savefig(
+        filename, transparent=True, bbox_inches="tight", pad_inches=-0.24, dpi=300
+    )
     plt.close()
     print(f"Saved {filename}")
 
