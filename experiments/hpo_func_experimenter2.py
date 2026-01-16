@@ -269,7 +269,7 @@ def run_config(config: dict, result_processor: ResultProcessor, custom_config: d
 def run_parallel(variable: str, run_setup=False, reset_experiments=False):
     experimenter = PyExperimenter(
         experiment_configuration_file_path="configs/exp_hpo2.yml",  # update path if needed
-        database_credential_file_path="configs/db_conf.yml",
+        database_credential_file_path="configs/db_conf_local.yml",
         name=variable,
         use_codecarbon=False
     )
