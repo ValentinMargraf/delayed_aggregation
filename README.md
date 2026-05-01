@@ -1,6 +1,6 @@
 # Repository for Experimental Results
 
-This repository contains the code and data used for the experiments reported in the paper Imprecise Acquisitions in Bayesian Optimization.  
+This repository contains the code and data used for the experiments reported in the paper.
 All identifying information (e.g., author names, affiliations, and institution-specific details) has been removed to preserve anonymity.
 
 ---
