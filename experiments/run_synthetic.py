@@ -1,0 +1,193 @@
+import torch
+from botorch.models.fully_bayesian import FullyBayesianSingleTaskGP
+from torch import Tensor
+import matplotlib.pyplot as plt
+from botorch.models import SingleTaskGP, SaasFullyBayesianSingleTaskGP
+from botorch.acquisition import (
+    AcquisitionFunction,
+    UpperConfidenceBound,
+    ExpectedImprovement,
+)
+from botorch.optim import optimize_acqf
+from botorch.optim.fit import fit_gpytorch_mll_torch
+from gpytorch.means import ConstantMean
+from gpytorch.kernels import ScaleKernel, RBFKernel, MaternKernel
+from gpytorch.likelihoods import GaussianLikelihood
+from botorch.fit import fit_gpytorch_mll, fit_fully_bayesian_model_nuts
+from gpytorch.mlls import ExactMarginalLogLikelihood
+import pandas as pd
+import pyro
+import pyro.distributions as dist
+from pyro.infer import MCMC, NUTS
+
+from soft_revision import filter_models_by_alpha, compute_model_log_posteriors
+from gaussian_process_models import pyro_gp_model, run_mcmc, build_gp_from_lengthscale, mixture_predict, get_mcmc
+from acquisition_functions import MixtureUCB, sd_acqf_optimize, RiskAwareUCB, sd_acqf_optimize_median, RiskAwareEI, \
+    MixtureEI
+#from own_functions import OneDimSine
+from gaussian_process_models import (
+    pyro_gp_model,
+    run_mcmc,
+    build_gp_from_posterior,
+    mixture_predict,
+)
+from acquisition_functions import (
+    MixtureUCB,
+    sd_acqf_optimize,
+    RiskAwareUCB,
+    sd_acqf_optimize_median,
+)
+from botorch.models.utils.gpytorch_modules import get_covar_module_with_dim_scaled_prior
+
+
+device = torch.device("cpu")
+dtype = torch.float64
+
+
+
+# Median selection
+def make_reference_grid(bounds, n_grid=256):
+    d = bounds.shape[1]
+    sobol = torch.quasirandom.SobolEngine(d, scramble=True)
+    X = sobol.draw(n_grid).to(bounds)
+    return bounds[0] + (bounds[1] - bounds[0]) * X
+
+
+
+# -------------------------
+# BO loop (now generic)
+# -------------------------
+def run_bo(
+    obj_func, X_init, Y_init, bounds, n_iter=5, method="Standard UCB", acqfunc="UCB", alpha_cut=0,
+lengthscales=None ,  risk_aware_lam=1
+):
+    X_train_scaled, Y_train = X_init.clone(), Y_init.clone()
+    best_vals = [Y_train.min().item()]
+    dim = X_train_scaled.shape[1]
+    #print("X_train_scaled", X_train_scaled)
+    Y_mean = Y_train.mean()
+    Y_std = Y_train.std(unbiased=True)
+    print("Best val", Y_train.min())
+
+    Y_train_scaled = (Y_train - Y_mean) / Y_std
+
+
+    bounds = bounds
+
+
+
+    for it in range(n_iter):
+
+        gp_models = [build_gp_from_lengthscale(X_train_scaled, Y_train_scaled, l, kernel = "rbf")
+                     for l in lengthscales]
+
+        if alpha_cut != 0:
+            log_post, details = compute_model_log_posteriors(
+                gp_models,
+                X_train_scaled,
+                Y_train_scaled,
+                extract_theta_fn=None,  # set if you want to include prior
+                log_prior_fn=None,  # set if available
+                use_prior=False  # set True if you provide log_prior_fn + extract_theta_fn
+            )
+
+            filtered_models, rels, keep_idx = filter_models_by_alpha(gp_models, log_post, alpha=alpha_cut)
+
+            print(f"Kept {len(filtered_models)} / {len(gp_models)} models (alpha={alpha_cut})")
+            gp_models = filtered_models
+
+        # FB BASELINES
+        if method == "Fully bayesian":
+            acq = MixtureUCB(gp_models, beta=1.0, maximize=False) if acqfunc == "UCB" else MixtureEI(gp_models, best_f=Y_train_scaled.min().item(), maximize=False)
+            X_next, _ = optimize_acqf(acq, bounds=bounds, q=1, num_restarts=20, raw_samples=512)
+        # MODEL AGGREGATION
+        elif method == "Fully bayesian median":
+            acq = MixtureUCB(gp_models, beta=1.0, maximize=False, median=True) if acqfunc == "UCB" \
+                else MixtureEI(gp_models, best_f=Y_train_scaled.min().item(), maximize=False, median=True)
+            X_next, _ = optimize_acqf(acq, bounds=bounds, q=1, num_restarts=20, raw_samples=512)
+
+
+        elif method == "Pick median AF":
+            X_ref = make_reference_grid(bounds, n_grid=1024).unsqueeze(dim=1)
+
+            af_vals = []
+            for gp in gp_models:
+                af = UpperConfidenceBound(gp, beta=1.0, maximize=False) if acqfunc == "UCB" else \
+                    ExpectedImprovement(gp, best_f=Y_train_scaled.min().item(), maximize=False)
+
+                with torch.no_grad():
+                    af_vals.append(af(X_ref).squeeze())
+
+            af_vals = torch.stack(af_vals)  # (M, n_grid)
+            dists = torch.cdist(af_vals, af_vals)  # (M, M)
+            median_idx = dists.sum(dim=1).argmin().item()
+            gp_median = gp_models[median_idx]
+
+            acq = UpperConfidenceBound(gp_median, beta=1.0, maximize=False) if acqfunc == "UCB" else \
+                ExpectedImprovement(gp_median, best_f=Y_train_scaled.min().item(), maximize=False)
+
+            X_next, _ = optimize_acqf(acq, bounds=bounds, q=1, num_restarts=20, raw_samples=512)
+
+
+
+        # AF AGGREGATION
+        elif method == "Aggregation UCB":
+            acq = RiskAwareUCB(gp_models, beta=1, lam=1.0, maximize=False, select_ucb=True) if acqfunc == "UCB" \
+                else RiskAwareEI(gp_models, best_f=Y_train_scaled.min().item(), lam=1.0, maximize=False, select_ucb=True)
+            X_next, _ = optimize_acqf(acq, bounds=bounds, q=1, num_restarts=20, raw_samples=512)
+        elif method == "Aggregation min":
+            acq = RiskAwareUCB(gp_models, beta=1, lam=1.0, maximize=False, select_min=True) if acqfunc == "UCB" \
+                else RiskAwareEI(gp_models, best_f=Y_train_scaled.min().item(), lam=1.0, maximize=False, select_min=True)
+            X_next, _ = optimize_acqf(acq, bounds=bounds, q=1, num_restarts=20, raw_samples=512)
+        elif method == "Aggregation max":
+            acq = RiskAwareUCB(gp_models, beta=1, lam=1.0, maximize=False, select_max=True) if acqfunc == "UCB" \
+                else RiskAwareEI(gp_models, best_f=Y_train_scaled.min().item(), lam=1.0, maximize=False, select_max=True)
+            X_next, _ = optimize_acqf(acq, bounds=bounds, q=1, num_restarts=20, raw_samples=512)
+        # SAASBO is mean at AF level
+        elif method == "SAASBO":
+            acq = RiskAwareUCB(gp_models, beta=1, lam=0.0, maximize=False, select_ucb=True) if acqfunc == "UCB" \
+                else RiskAwareEI(gp_models, best_f=Y_train_scaled.min().item(), lam=0.0, maximize=False, select_ucb=True)
+            X_next, _ = optimize_acqf(acq, bounds=bounds, q=1, num_restarts=20, raw_samples=512)
+        elif method == "Aggregation median":
+            acq = RiskAwareUCB(gp_models, beta=1, lam=1.0, maximize=False, select_median=True) if acqfunc == "UCB" \
+                else RiskAwareEI(gp_models, best_f=Y_train_scaled.min().item(), lam=1.0, maximize=False, select_median=True)
+            X_next, _ = optimize_acqf(acq, bounds=bounds, q=1, num_restarts=20, raw_samples=512)
+
+        # DECISION AGGREGATION
+        elif method == "SD lowest variance":
+            X_next = sd_acqf_optimize(gp_models, bounds, maximize=False, beta=1.0, num_restarts=20, raw_samples=512,select_lowest_variance=True)
+        elif method == "SD best mean":
+            X_next = sd_acqf_optimize(gp_models, bounds, maximize=False, beta=1.0, num_restarts=20, raw_samples=512,
+                                      select_lowest_variance=False)
+        elif method == "SD Median":
+            X_next = sd_acqf_optimize_median(gp_models, bounds, maximize=False, beta=1.0, num_restarts=20, raw_samples=512,best_f=Y_train_scaled.min().item(), cwise_median=True)
+            #print("XNEXT", X_next.dtype)
+        elif method == "SD G Median":
+            X_next = sd_acqf_optimize_median(gp_models, bounds, maximize=False, beta=1.0, num_restarts=20, raw_samples=512,best_f=Y_train_scaled.min().item(), geometric=True)
+        elif method == "SD Mean":
+            X_next = sd_acqf_optimize_median(gp_models, bounds, maximize=False, beta=1.0, num_restarts=20, raw_samples=512,best_f=Y_train_scaled.min().item(), mean=True)
+
+
+        # Evaluate next point in original units, scaling is done inside obj_func
+        y_next = obj_func(X_next).view(-1, 1)
+
+
+        # Append to original Y (for metrics)
+        Y_train = torch.cat([Y_train, y_next], dim=0)
+
+
+        # Standardize for GP fitting
+        Y_train_scaled = (Y_train - Y_train.mean()) / Y_train.std(unbiased=True)
+
+
+        # Append new X
+        X_train_scaled = torch.cat([X_train_scaled, X_next], dim=0)
+
+        # Track best observed value in original units
+        best_vals.append(Y_train.min().item())
+
+        best_val = Y_train.min().item()
+        print("Best val", Y_train.min())
+
+
+    return best_vals

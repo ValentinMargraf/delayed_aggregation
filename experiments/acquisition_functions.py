@@ -1,8 +1,13 @@
+import multiprocessing as mp
+import os
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+
 import torch
 from torch import Tensor
 import matplotlib.pyplot as plt
 from botorch.models import SingleTaskGP
 from botorch.acquisition import AcquisitionFunction, UpperConfidenceBound, ExpectedImprovement
+from botorch.acquisition.analytic import LogExpectedImprovement
 from botorch.optim import optimize_acqf
 from gpytorch.means import ConstantMean
 from gpytorch.kernels import ScaleKernel, RBFKernel, MaternKernel
@@ -177,6 +182,8 @@ def sd_acqf_optimize_median(gp_models, bounds, maximize=False, beta=1.0, num_res
         median_idx = closest_indices[torch.randint(0, closest_indices.size(0), (1,)).item()]
     elif geometric:
         def geometric_median(X, eps=1e-5, max_iter=100):
+
+
             y = X.mean(dim=0)  # init
             for _ in range(max_iter):
                 diff = X - y
@@ -229,6 +236,221 @@ def sd_acqf_optimize_median(gp_models, bounds, maximize=False, beta=1.0, num_res
         median_idx = closest_indices[torch.randint(0, closest_indices.size(0), (1,)).item()]
 
     return candidates[median_idx].unsqueeze(0)
+
+# ---------------------------------------------------------------------------
+# Decision-level aggregation operators (operator ablation).
+#
+# All operators aggregate the set of per-member AF maximizers X* = {x_j^*} and
+# return a single point. Consensus operators (coordinate/geometric median,
+# trimmed mean) produce a point in continuous space and then snap to the
+# nearest actual candidate, so the returned point always lies in X* -- matching
+# the paper's decision-level framing (select among candidates). The medoid is a
+# candidate by definition. Unlike the older sd_acqf_optimize_median, this
+# routine correctly threads `acqfunc` so decision-level EI maximizes each
+# member's EI (not UCB).
+# ---------------------------------------------------------------------------
+def _geometric_median(X, eps=1e-6, max_iter=200):
+    """Weiszfeld geometric median of rows of X (shape (M, d)) -> (d,)."""
+    y = X.mean(dim=0)
+    for _ in range(max_iter):
+        dist = torch.norm(X - y, dim=1)
+        nz = dist > eps
+        if not nz.any():
+            break
+        w = 1.0 / dist[nz]
+        y_new = (w[:, None] * X[nz]).sum(dim=0) / w.sum()
+        if torch.norm(y - y_new) < eps:
+            return y_new
+        y = y_new
+    return y
+
+
+def _consensus_candidate(candidates, operator, trim_frac=0.25):
+    """Aggregate candidate maximizers (M, d) -> a single candidate (d,)."""
+    M, d = candidates.shape
+    if operator == "medoid":
+        # true medoid: candidate minimizing summed L2 distance to all candidates
+        D = torch.cdist(candidates, candidates)          # (M, M)
+        return candidates[D.sum(dim=1).argmin().item()]
+    if operator == "coordinate_median":
+        c = candidates.median(dim=0).values              # (d,)  X-median
+    elif operator == "geometric_median":
+        c = _geometric_median(candidates)                # (d,)
+    elif operator == "trimmed_mean":
+        centroid = candidates.mean(dim=0)
+        dist = torch.norm(candidates - centroid, dim=1)
+        k = max(1, int(round((1.0 - trim_frac) * M)))    # keep closest (1-trim)
+        keep = torch.argsort(dist)[:k]
+        c = candidates[keep].mean(dim=0)                 # (d,)
+    else:
+        raise ValueError(f"unknown operator {operator!r}")
+    # snap consensus point to nearest actual candidate
+    nearest = torch.norm(candidates - c.unsqueeze(0), dim=1).argmin().item()
+    return candidates[nearest]
+
+
+# ---------------------------------------------------------------------------
+# Assumption 1 instrumentation.
+#
+# Assumption 1 claims that maximizers of low-misspecification models lie inside
+# a neighbourhood N of the oracle maximizer while high-misspecification ones lie
+# outside. Both halves are observable from quantities the aggregation step
+# already computes: the per-model maximizers x_j*, and a per-model quality score.
+#
+# Set AGG_DIAG_SINK to a list to start recording. The maximizers are free (they
+# are computed anyway) so they are logged every iteration; the marginal
+# log-likelihood costs one Cholesky solve per model, so it is only evaluated
+# every AGG_DIAG_LOGLIK_EVERY-th iteration. Recording never raises: a failure
+# here must not kill a multi-hour BO run.
+AGG_DIAG_SINK = None
+AGG_DIAG_LOGLIK_EVERY = 5
+
+
+def _agg_diag_record(gp_models, candidates, x_next, operator, acqfunc):
+    call_idx = len(AGG_DIAG_SINK)
+    loglik = None
+    if call_idx % AGG_DIAG_LOGLIK_EVERY == 0:
+        try:
+            from soft_revision import compute_marginal_log_likelihood_from_gp
+            Xtr = gp_models[0].train_inputs[0]
+            Ytr = gp_models[0].train_targets
+            loglik = [float(compute_marginal_log_likelihood_from_gp(gp, Xtr, Ytr))
+                      for gp in gp_models]
+        except Exception:
+            loglik = None
+    AGG_DIAG_SINK.append(dict(
+        call=call_idx,
+        n_train=int(gp_models[0].train_targets.shape[-1]),
+        operator=operator, acqfunc=acqfunc,
+        candidates=candidates.detach().cpu().numpy().copy(),   # (M, d)
+        x_next=x_next.detach().cpu().numpy().copy(),           # (d,)
+        loglik=loglik,
+    ))
+
+
+# Number of worker threads for the M per-member acquisition optimizations.
+# 1 (the default) reproduces the original sequential behaviour EXACTLY, including
+# the consumption order of the global RNG. Set IABO_AGG_WORKERS > 1 -- or pass
+# workers= -- to run them concurrently; see _optimize_members for what changes.
+AGG_WORKERS = int(os.environ.get("IABO_AGG_WORKERS", "1"))
+# "process" sidesteps the GIL (BoTorch's optimizer spends much of its time in
+# Python/SciPy glue, so threads contend); "thread" avoids the fork overhead.
+AGG_BACKEND = os.environ.get("IABO_AGG_BACKEND", "process")
+
+
+def _acq_for(gp, acqfunc, best_f, maximize, beta):
+    """acqfunc in {"UCB", "EI", "LogEI"}.
+
+    NOTE for the decision-level path: log is strictly monotone, so
+    argmax_x EI_j(x) == argmax_x logEI_j(x) in exact arithmetic. Switching to
+    LogEI therefore cannot change the candidate set -- or the aggregate -- except
+    through the optimizer, which is precisely the numerical effect LogEI exists to
+    fix. Any observed difference here IS the flatness effect, isolated.
+    """
+    if acqfunc == "UCB":
+        return UpperConfidenceBound(gp, beta=beta, maximize=maximize)
+    if acqfunc == "LogEI":
+        return LogExpectedImprovement(gp, best_f=best_f, maximize=maximize)
+    return ExpectedImprovement(gp, best_f=best_f, maximize=maximize)
+
+
+def _optimize_member_task(args):
+    """Module-level worker so it can be pickled by the process backend."""
+    (gp, bounds, acqfunc, best_f, maximize, beta, num_restarts, raw_samples,
+     seed, threads) = args
+    torch.set_num_threads(max(1, threads))
+    torch.manual_seed(seed)
+    acq = _acq_for(gp, acqfunc, best_f, maximize, beta)
+    x_j, _ = optimize_acqf(acq, bounds=bounds, q=1, num_restarts=num_restarts,
+                           raw_samples=raw_samples)
+    return x_j
+
+
+def _optimize_members(gp_models, bounds, acqfunc, best_f, maximize, beta,
+                      num_restarts, raw_samples, workers, backend=None):
+    """Maximize each member's acquisition function; returns a list of (1, d) tensors.
+
+    The M optimizations are independent -- this is the step the paper calls
+    trivially parallelizable, and it is the dominant per-iteration cost in high
+    dimensions. With workers > 1 they run in a thread pool (BoTorch's optimizer
+    spends its time in BLAS and SciPy, both of which release the GIL).
+
+    Reproducibility: concurrent execution would otherwise interleave draws from
+    the global RNG, so the parallel path gives each member its own forked RNG
+    seeded from (one draw of the global RNG, member index). The result is then
+    independent of the worker count -- W=4 and W=16 produce identical candidates
+    -- but NOT identical to the sequential path, which keeps sharing the global
+    stream. The sequential default is therefore left untouched so that existing
+    results stay reproducible; parallel runs are internally reproducible and
+    should be labelled as their own batch.
+    """
+    if workers is None:
+        workers = AGG_WORKERS
+    if workers <= 1:
+        out = []
+        for gp in gp_models:
+            acq = _acq_for(gp, acqfunc, best_f, maximize, beta)
+            x_j, _ = optimize_acqf(acq, bounds=bounds, q=1,
+                                   num_restarts=num_restarts, raw_samples=raw_samples)
+            out.append(x_j)
+        return out
+
+    backend = AGG_BACKEND if backend is None else backend
+    base_seed = int(torch.randint(0, 2 ** 31 - 1, (1,)).item())
+    workers = min(workers, len(gp_models))
+    # avoid BLAS oversubscription: split the process-wide thread budget
+    n_threads = torch.get_num_threads()
+    per_worker = max(1, n_threads // workers)
+
+    if backend == "process":
+        jobs = [(gp, bounds, acqfunc, best_f, maximize, beta, num_restarts,
+                 raw_samples, base_seed + j, per_worker)
+                for j, gp in enumerate(gp_models)]
+        # fork: children inherit the already-imported torch/botorch, so pool
+        # start-up is milliseconds rather than a full interpreter boot
+        ctx = mp.get_context("fork")
+        with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as ex:
+            return list(ex.map(_optimize_member_task, jobs))
+
+    def one(job):
+        j, gp = job
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(base_seed + j)
+            acq = _acq_for(gp, acqfunc, best_f, maximize, beta)
+            x_j, _ = optimize_acqf(acq, bounds=bounds, q=1,
+                                   num_restarts=num_restarts, raw_samples=raw_samples)
+        return x_j
+
+    torch.set_num_threads(per_worker)
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            return list(ex.map(one, enumerate(gp_models)))
+    finally:
+        torch.set_num_threads(n_threads)
+
+
+def sd_acqf_optimize_agg(gp_models, bounds, operator="medoid", acqfunc="UCB",
+                         best_f=None, maximize=False, beta=1.0, num_restarts=20,
+                         raw_samples=512, trim_frac=0.25, workers=None, backend=None):
+    """Decision-level aggregation with a selectable operator.
+
+    operator in {"medoid", "geometric_median", "coordinate_median",
+    "trimmed_mean"}. Each GP member maximizes its own acquisition function
+    (`acqfunc` = "UCB" or "EI"); the resulting candidates are aggregated by
+    `operator`. `workers` controls parallelism over the M optimizations (default
+    = IABO_AGG_WORKERS = 1 = sequential). Returns X_next of shape (1, d).
+    """
+    candidates = _optimize_members(gp_models, bounds, acqfunc, best_f, maximize,
+                                   beta, num_restarts, raw_samples, workers, backend)
+    candidates = torch.cat(candidates, dim=0)            # (M, d)
+    x_next = _consensus_candidate(candidates, operator, trim_frac=trim_frac)
+    if AGG_DIAG_SINK is not None:
+        try:
+            _agg_diag_record(gp_models, candidates, x_next, operator, acqfunc)
+        except Exception:
+            pass
+    return x_next.unsqueeze(0)
+
 
 def sd_acqf_optimize(gp_models, bounds, maximize=False, beta=1.0, num_restarts=20, raw_samples=512, select_lowest_variance=True, acqfunc="UCB",best_f=None):
     r"""
@@ -394,10 +616,12 @@ class RiskAwareEI(AcquisitionFunction):
         select_min=False,
         select_max=False,
         select_median=False,
+        use_log=False,
     ):
         super().__init__(gp_models[0])
         self.gp_models = gp_models
         self.best_f = best_f
+        self.use_log = use_log
         self.lam = lam
         self.maximize = maximize
         self.select_ucb = select_ucb
@@ -410,8 +634,14 @@ class RiskAwareEI(AcquisitionFunction):
             X = X.unsqueeze(0)
 
         # compute EI for each GP
+        # use_log aggregates log-EI instead of EI. This matters ONLY for the mean:
+        # order statistics (median/min/max) commute with a monotone transform, so
+        # those aggregations are unchanged. mean(log EI) is the log of the
+        # GEOMETRIC mean of the members' EI -- i.e. a log (geometric) pool rather
+        # than the linear pool that mean-EI computes.
+        _cls = LogExpectedImprovement if self.use_log else ExpectedImprovement
         q_values = torch.stack([
-            ExpectedImprovement(gp, best_f=self.best_f, maximize=self.maximize)(X)
+            _cls(gp, best_f=self.best_f, maximize=self.maximize)(X)
             for gp in self.gp_models
         ], dim=0)  # shape: (num_models, batch)
 

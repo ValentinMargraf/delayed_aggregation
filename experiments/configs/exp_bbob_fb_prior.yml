@@ -1,0 +1,29 @@
+  PY_EXPERIMENTER:
+    n_jobs: 1
+
+    Database:
+      provider: mysql
+      database: imprecise_bo
+      table:
+        name: botorch #
+        keyfields:
+          "testfunction":
+            type: VARCHAR(50)
+          "acq_func":
+            type: VARCHAR(50)
+          "method":
+            type: VARCHAR(50)
+          "risk_aware_lam":
+            type: INT
+          "seed":
+            type: INT
+          "alpha_cut":
+            type: FLOAT
+          "hyperprior":
+            type: VARCHAR(50)
+
+      logtables:
+        results:
+          best_value: TEXT
+          regret: TEXT
+          fmin: DOUBLE

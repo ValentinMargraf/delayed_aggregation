@@ -234,35 +234,25 @@ def run_parallel(variable: str, run_setup=False, reset_experiments=False):
             experimenter.reset_experiments( 'error' )
         else:
 
-            functions = [   "griewank50" , "ackley50",  "rastrigin20", "levy32"]
+            functions = ["levy32", "ackley50", "griewank50"]
 
             hyperpriors = [ "saasbo"] #,"default_botorch_rbf" ] #, "saasbo", "scorebo"] #, "scorebo" , "saasbo"] #, "botorch_default", "multimodal"]
             acq_funcs = [    "EI", "UCB" ] #,  "EI"] #"UCB", "EI"]
             methods = [
-                #"Expected Improvement",
-                #"Standard UCB",
-                #"Standard UCB (beta=2)",
-                #"Fully bayesian",
-                #"SD Median",
-                #"SAASBO",
-
-
-                #"Fully bayesian median",
-                #"Aggregation UCB",
-                #"Aggregation min",
-                #"Aggregation max",
-
-                #"Aggregation median",
-                #"SD lowest variance",
-                #"SD G Median",
-                #"SD best mean",
-                #"SD Mean",
-                "Pick median AF",
-                ]
+                "Expected Improvement",   # single GP, EI
+                "Standard UCB",           # single GP, UCB (beta=1)
+                "Standard UCB (beta=2)",  # single GP, UCB (beta=2)
+                "Fully bayesian",         # model level: F.B. mean
+                "Fully bayesian median",  # model level: F.B. median
+                "SAASBO",                 # AF level: mean Q
+                "Aggregation median",     # AF level: median Q
+                "Aggregation UCB",        # AF level: UCB Q
+                "SD Median",              # decision level: medoid X (ours)
+            ]
 
 
             rows = []
-            seeds = list(range(10)) #+10 #0))
+            seeds = list(range(30))
 
             for seed in seeds: #[20,21]: #seeds:
                 for fct in functions:
@@ -298,7 +288,10 @@ def run_parallel(variable: str, run_setup=False, reset_experiments=False):
 
 
 if __name__ == "__main__":
-    variable_job_id = str(sys.argv[1])
-    variable_task_id = str(sys.argv[2])
-    variable = f"{variable_job_id}_{variable_task_id}"
-    run_parallel(variable, run_setup=True, reset_experiments=False)
+    # python <script>.py setup               -> fill the experiment table
+    # python <script>.py <job_id> <task_id>  -> execute open experiments
+    if len(sys.argv) > 1 and sys.argv[1] == "setup":
+        run_parallel("setup", run_setup=True, reset_experiments=False)
+    else:
+        variable = f"{sys.argv[1]}_{sys.argv[2]}" if len(sys.argv) > 2 else "local"
+        run_parallel(variable, run_setup=False, reset_experiments=False)
